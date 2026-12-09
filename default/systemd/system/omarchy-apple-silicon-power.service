@@ -1,0 +1,15 @@
+[Unit]
+Description=Omarchy adaptive hardware power tuner for Apple Silicon
+After=power-profiles-daemon.service upower.service NetworkManager.service systemd-logind.service
+Wants=power-profiles-daemon.service upower.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/omarchy-apple-silicon-power monitor
+Restart=on-failure
+RestartSec=2
+
+[Install]
+# power-profiles-daemon orders itself after multi-user.target, so WantedBy
+# graphical.target avoids an indirect systemd ordering cycle at boot.
+WantedBy=graphical.target

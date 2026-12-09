@@ -1,0 +1,415 @@
+#!/bin/bash
+
+# omarchy:summary=Adaptive active power tuning for Apple Silicon Macs
+# omarchy:args=[apply|monitor|status]
+# omarchy:hidden=true
+# omarchy:requires-sudo=true
+
+# Dynamically discovers Apple Silicon E-core vs P-core policies by
+# cpuinfo_max_freq and cpu_capacity, then applies:
+# - PCIe ASPM powersupersave (fallback powersave)
+# - cpuidle teo governor
+# - PCI runtime PM auto for sdhci-pci, hci_bcm4377, and pcieport
+# - Adaptive VM dirty writeback coalescing on battery/power-saver
+# - E-core cpu.uclamp.max on user background.slice on battery/power-saver
+# - Adaptive schedutil rate_limit_us (respecting explicit performance profile)
+
+set -euo pipefail
+
+if (( ${EUID:-$(id -u)} != 0 )) && [[ ${OMARCHY_TEST_MODE:-0} == "1" ]]; then
+  SYSFS_ROOT="${OMARCHY_SYSFS_ROOT:-/sys}"
+  PROC_SYS_ROOT="${OMARCHY_PROC_SYS_ROOT:-/proc/sys}"
+  CGROUP_ROOT="${OMARCHY_CGROUP_ROOT:-/sys/fs/cgroup}"
+  BUSCTL_BIN="${OMARCHY_BUSCTL_BIN:-$(command -v busctl || echo /usr/bin/busctl)}"
+  DBUS_MONITOR_BIN="${OMARCHY_DBUS_MONITOR_BIN:-$(command -v dbus-monitor || echo /usr/bin/dbus-monitor)}"
+  OVERRIDE_PROFILE="${OMARCHY_MOCK_PROFILE:-}"
+  OVERRIDE_AC="${OMARCHY_MOCK_AC_ONLINE:-}"
+  DEFAULTS_FILE="${OMARCHY_DEFAULTS_FILE:-}"
+  LOCK_FILE=""
+else
+  SYSFS_ROOT="/sys"
+  PROC_SYS_ROOT="/proc/sys"
+  CGROUP_ROOT="/sys/fs/cgroup"
+  BUSCTL_BIN="/usr/bin/busctl"
+  DBUS_MONITOR_BIN="/usr/bin/dbus-monitor"
+  OVERRIDE_PROFILE=""
+  OVERRIDE_AC=""
+  DEFAULTS_FILE="/etc/default/omarchy-apple-silicon-power"
+  LOCK_FILE="/run/omarchy-apple-silicon-power.lock"
+fi
+
+ASPM_PREFERRED="powersupersave"
+ASPM_FALLBACK="powersave"
+CPUIDLE_GOV_PREFERRED="teo"
+
+ECORE_RATE_BALANCED_AC="250"
+PCORE_RATE_BALANCED_AC="1500"
+ECORE_RATE_BALANCED_BAT="250"
+PCORE_RATE_BALANCED_BAT="2500"
+ECORE_RATE_SAVER="1000"
+PCORE_RATE_SAVER="5000"
+BATTERY_BOOST_BALANCED="1"
+AC_BOOST_BALANCED="1"
+
+DIRTY_WRITEBACK_AC_CS="1500"
+DIRTY_EXPIRE_AC_CS="3000"
+DIRTY_WRITEBACK_BAT_CS="6000"
+DIRTY_EXPIRE_BAT_CS="6000"
+
+UCLAMP_BACKGROUND_ECORE="1"
+
+load_defaults_file() {
+  local file="$1"
+  [[ -n $file && -r $file ]] || return 0
+  local k v
+  while IFS='=' read -r k v; do
+    [[ $k =~ ^[A-Z0-9_]+$ ]] || continue
+    case "$k" in
+      ASPM_PREFERRED)
+        [[ $v =~ ^(default|performance|powersave|powersupersave)$ ]] && ASPM_PREFERRED="$v"
+        ;;
+      ASPM_FALLBACK)
+        [[ $v =~ ^(default|performance|powersave|powersupersave)$ ]] && ASPM_FALLBACK="$v"
+        ;;
+      CPUIDLE_GOV_PREFERRED)
+        [[ $v =~ ^(teo|menu|ladder)$ ]] && CPUIDLE_GOV_PREFERRED="$v"
+        ;;
+      ECORE_RATE_BALANCED_AC)
+        [[ $v =~ ^[0-9]+$ ]] && (( v >= 50 && v <= 100000 )) && ECORE_RATE_BALANCED_AC="$v"
+        ;;
+      PCORE_RATE_BALANCED_AC)
+        [[ $v =~ ^[0-9]+$ ]] && (( v >= 50 && v <= 100000 )) && PCORE_RATE_BALANCED_AC="$v"
+        ;;
+      ECORE_RATE_BALANCED_BAT)
+        [[ $v =~ ^[0-9]+$ ]] && (( v >= 50 && v <= 100000 )) && ECORE_RATE_BALANCED_BAT="$v"
+        ;;
+      PCORE_RATE_BALANCED_BAT)
+        [[ $v =~ ^[0-9]+$ ]] && (( v >= 50 && v <= 100000 )) && PCORE_RATE_BALANCED_BAT="$v"
+        ;;
+      ECORE_RATE_SAVER)
+        [[ $v =~ ^[0-9]+$ ]] && (( v >= 50 && v <= 100000 )) && ECORE_RATE_SAVER="$v"
+        ;;
+      PCORE_RATE_SAVER)
+        [[ $v =~ ^[0-9]+$ ]] && (( v >= 50 && v <= 100000 )) && PCORE_RATE_SAVER="$v"
+        ;;
+      BATTERY_BOOST_BALANCED)
+        [[ $v =~ ^[01]$ ]] && BATTERY_BOOST_BALANCED="$v"
+        ;;
+      AC_BOOST_BALANCED)
+        [[ $v =~ ^[01]$ ]] && AC_BOOST_BALANCED="$v"
+        ;;
+      DIRTY_WRITEBACK_AC_CS)
+        [[ $v =~ ^[0-9]+$ ]] && (( v >= 100 && v <= 60000 )) && DIRTY_WRITEBACK_AC_CS="$v"
+        ;;
+      DIRTY_EXPIRE_AC_CS)
+        [[ $v =~ ^[0-9]+$ ]] && (( v >= 100 && v <= 60000 )) && DIRTY_EXPIRE_AC_CS="$v"
+        ;;
+      DIRTY_WRITEBACK_BAT_CS)
+        [[ $v =~ ^[0-9]+$ ]] && (( v >= 100 && v <= 60000 )) && DIRTY_WRITEBACK_BAT_CS="$v"
+        ;;
+      DIRTY_EXPIRE_BAT_CS)
+        [[ $v =~ ^[0-9]+$ ]] && (( v >= 100 && v <= 60000 )) && DIRTY_EXPIRE_BAT_CS="$v"
+        ;;
+      UCLAMP_BACKGROUND_ECORE)
+        [[ $v =~ ^[01]$ ]] && UCLAMP_BACKGROUND_ECORE="$v"
+        ;;
+    esac
+  done <"$file"
+}
+
+load_defaults_file "$DEFAULTS_FILE"
+
+write_sysfs() {
+  local path="$1"
+  local value="$2"
+  [[ -e $path && -w $path ]] || return 0
+  printf '%s' "$value" >"$path" 2>/dev/null || true
+}
+
+read_first_line() {
+  local path="$1"
+  local line=""
+  [[ -r $path ]] || return 1
+  IFS= read -r line <"$path" 2>/dev/null || true
+  printf '%s\n' "$line"
+}
+
+is_ac_online() {
+  if [[ -n $OVERRIDE_AC ]]; then
+    [[ $OVERRIDE_AC == "1" ]]
+    return
+  fi
+  local ps type online
+  for ps in "$SYSFS_ROOT"/class/power_supply/*; do
+    [[ -r $ps/type && -r $ps/online ]] || continue
+    type=$(read_first_line "$ps/type") || continue
+    [[ $type == "Mains" ]] || continue
+    online=$(read_first_line "$ps/online") || continue
+    if [[ $online == "1" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+get_active_profile() {
+  if [[ -n $OVERRIDE_PROFILE ]]; then
+    printf '%s\n' "$OVERRIDE_PROFILE"
+    return 0
+  fi
+  if [[ -x $BUSCTL_BIN ]]; then
+    local out
+    out=$("$BUSCTL_BIN" get-property org.freedesktop.UPower.PowerProfiles /org/freedesktop/UPower/PowerProfiles org.freedesktop.UPower.PowerProfiles ActiveProfile 2>/dev/null ||
+      "$BUSCTL_BIN" get-property net.hadess.PowerProfiles /net/hadess/PowerProfiles net.hadess.PowerProfiles ActiveProfile 2>/dev/null || true)
+    if [[ $out =~ \"([a-z-]+)\" ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  fi
+  printf 'balanced\n'
+}
+
+apply_aspm() {
+  local policy_file="$SYSFS_ROOT/module/pcie_aspm/parameters/policy"
+  [[ -r $policy_file && -w $policy_file ]] || return 0
+  local available
+  available=$(read_first_line "$policy_file") || return 0
+  if [[ " $available " == *" $ASPM_PREFERRED "* || " $available " == *" [$ASPM_PREFERRED] "* ]]; then
+    write_sysfs "$policy_file" "$ASPM_PREFERRED"
+  elif [[ " $available " == *" $ASPM_FALLBACK "* || " $available " == *" [$ASPM_FALLBACK] "* ]]; then
+    write_sysfs "$policy_file" "$ASPM_FALLBACK"
+  fi
+}
+
+apply_cpuidle_governor() {
+  local avail_file="$SYSFS_ROOT/devices/system/cpu/cpuidle/available_governors"
+  local cur_file="$SYSFS_ROOT/devices/system/cpu/cpuidle/current_governor"
+  [[ -r $avail_file && -w $cur_file ]] || return 0
+  local avail cur
+  avail=$(read_first_line "$avail_file") || return 0
+  cur=$(read_first_line "$cur_file" || true)
+  if [[ " $avail " == *" $CPUIDLE_GOV_PREFERRED "* && $cur != "$CPUIDLE_GOV_PREFERRED" ]]; then
+    write_sysfs "$cur_file" "$CPUIDLE_GOV_PREFERRED"
+  fi
+}
+
+apply_pci_runtime_pm() {
+  local drv dev
+  for drv in sdhci-pci hci_bcm4377 pcieport; do
+    for dev in "$SYSFS_ROOT/bus/pci/drivers/$drv"/*; do
+      [[ -e $dev/power/control ]] || continue
+      write_sysfs "$dev/power/control" "auto"
+    done
+  done
+}
+
+apply_vm_writeback_tuning() {
+  local ac_online="$1"
+  local profile="$2"
+  local wb_file="$PROC_SYS_ROOT/vm/dirty_writeback_centisecs"
+  local exp_file="$PROC_SYS_ROOT/vm/dirty_expire_centisecs"
+  if [[ $profile == "power-saver" ]] || (( ac_online == 0 )); then
+    write_sysfs "$wb_file" "$DIRTY_WRITEBACK_BAT_CS"
+    write_sysfs "$exp_file" "$DIRTY_EXPIRE_BAT_CS"
+  else
+    write_sysfs "$wb_file" "$DIRTY_WRITEBACK_AC_CS"
+    write_sysfs "$exp_file" "$DIRTY_EXPIRE_AC_CS"
+  fi
+}
+
+compute_ecore_uclamp_pct() {
+  local c cap min_cap=0 max_cap=0
+  for c in "$SYSFS_ROOT"/devices/system/cpu/cpu[0-9]*/cpu_capacity; do
+    [[ -r $c ]] || continue
+    cap=$(read_first_line "$c" || true)
+    [[ $cap =~ ^[0-9]+$ ]] && (( cap > 0 )) || continue
+    if (( min_cap == 0 || cap < min_cap )); then min_cap=$cap; fi
+    if (( cap > max_cap )); then max_cap=$cap; fi
+  done
+  if (( min_cap > 0 && max_cap > min_cap )); then
+    local pct=$(( (min_cap * 100) / max_cap ))
+    if (( pct >= 15 && pct <= 90 )); then
+      printf '%d\n' "$pct"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+apply_background_uclamp() {
+  local ac_online="$1"
+  local profile="$2"
+  local target_uclamp="max"
+  if [[ $UCLAMP_BACKGROUND_ECORE == "1" && $profile != "performance" ]]; then
+    if [[ $profile == "power-saver" ]] || (( ac_online == 0 )); then
+      local pct
+      if pct=$(compute_ecore_uclamp_pct); then
+        target_uclamp="$pct"
+      fi
+    fi
+  fi
+
+  local bg_uclamp
+  for bg_uclamp in "$CGROUP_ROOT"/user.slice/user-*.slice/user@*.service/background.slice/cpu.uclamp.max; do
+    [[ -w $bg_uclamp ]] || continue
+    write_sysfs "$bg_uclamp" "$target_uclamp"
+  done
+}
+
+uncap_policies_to_max() {
+  local p maxf
+  for p in "$@"; do
+    maxf=$(read_first_line "$p/cpuinfo_max_freq" 2>/dev/null || true)
+    if [[ $maxf =~ ^[0-9]+$ ]]; then
+      write_sysfs "$p/scaling_max_freq" "$maxf"
+    fi
+  done
+}
+
+apply_cpu_tuning() {
+  local ac_online=0
+  if is_ac_online; then
+    ac_online=1
+  fi
+
+  local profile
+  profile=$(get_active_profile)
+
+  apply_vm_writeback_tuning "$ac_online" "$profile"
+  apply_background_uclamp "$ac_online" "$profile"
+
+  local boost_file="$SYSFS_ROOT/devices/system/cpu/cpufreq/boost"
+  local policies=()
+  local p maxf min_max_freq=0
+  for p in "$SYSFS_ROOT"/devices/system/cpu/cpufreq/policy*; do
+    [[ -d $p ]] || continue
+    policies+=("$p")
+    maxf=$(read_first_line "$p/cpuinfo_max_freq" 2>/dev/null || true)
+    if [[ $maxf =~ ^[0-9]+$ ]]; then
+      if (( min_max_freq == 0 || maxf < min_max_freq )); then
+        min_max_freq=$maxf
+      fi
+    fi
+  done
+
+  (( ${#policies[@]} > 0 )) || return 0
+
+  local any_perf=0 gov
+  for p in "${policies[@]}"; do
+    gov=$(read_first_line "$p/scaling_governor" 2>/dev/null || true)
+    if [[ $gov == "performance" ]]; then
+      any_perf=1
+      break
+    fi
+  done
+
+  if [[ $profile == "performance" ]] || (( any_perf == 1 )); then
+    write_sysfs "$boost_file" "1"
+    uncap_policies_to_max "${policies[@]}"
+    return 0
+  fi
+
+  local ecore_rate pcore_rate target_boost
+  if [[ $profile == "power-saver" ]]; then
+    ecore_rate="$ECORE_RATE_SAVER"
+    pcore_rate="$PCORE_RATE_SAVER"
+    target_boost="0"
+  elif (( ac_online == 1 )); then
+    ecore_rate="$ECORE_RATE_BALANCED_AC"
+    pcore_rate="$PCORE_RATE_BALANCED_AC"
+    target_boost="$AC_BOOST_BALANCED"
+  else
+    ecore_rate="$ECORE_RATE_BALANCED_BAT"
+    pcore_rate="$PCORE_RATE_BALANCED_BAT"
+    target_boost="$BATTERY_BOOST_BALANCED"
+  fi
+
+  write_sysfs "$boost_file" "$target_boost"
+  if [[ $target_boost == "1" ]]; then
+    uncap_policies_to_max "${policies[@]}"
+  fi
+
+  for p in "${policies[@]}"; do
+    gov=$(read_first_line "$p/scaling_governor" 2>/dev/null || true)
+    [[ $gov == "schedutil" ]] || continue
+    [[ -w $p/schedutil/rate_limit_us ]] || continue
+
+    maxf=$(read_first_line "$p/cpuinfo_max_freq" 2>/dev/null || true)
+    if [[ $maxf =~ ^[0-9]+$ ]] && (( min_max_freq > 0 && maxf <= min_max_freq )); then
+      write_sysfs "$p/schedutil/rate_limit_us" "$ecore_rate"
+    else
+      write_sysfs "$p/schedutil/rate_limit_us" "$pcore_rate"
+    fi
+  done
+}
+
+apply_once_locked() {
+  if [[ -n $LOCK_FILE ]] && command -v flock >/dev/null 2>&1; then
+    (
+      exec 9>"$LOCK_FILE"
+      flock -w 10 9 || true
+      apply_aspm
+      apply_cpuidle_governor
+      apply_pci_runtime_pm
+      apply_cpu_tuning
+    )
+  else
+    apply_aspm
+    apply_cpuidle_governor
+    apply_pci_runtime_pm
+    apply_cpu_tuning
+  fi
+}
+
+cmd_apply() {
+  apply_once_locked
+}
+
+cmd_monitor() {
+  local line listening=0
+  while IFS= read -r line; do
+    if (( !listening )) || [[ $line == signal* && ($line == *member=PropertiesChanged* || $line == *member=SessionNew*) ]]; then
+      listening=1
+      apply_once_locked || true
+    fi
+  done < <("$DBUS_MONITOR_BIN" --system \
+    "type='signal',sender='org.freedesktop.UPower.PowerProfiles',path='/org/freedesktop/UPower/PowerProfiles',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'" \
+    "type='signal',sender='org.freedesktop.UPower',path='/org/freedesktop/UPower',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'" \
+    "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='SessionNew'")
+
+  echo "omarchy-apple-silicon-power: D-Bus monitor exited" >&2
+  return 1
+}
+
+cmd_status() {
+  local ac="battery"
+  if is_ac_online; then
+    ac="ac"
+  fi
+  printf 'power_source=%s\n' "$ac"
+  printf 'active_profile=%s\n' "$(get_active_profile)"
+  printf 'aspm=%s\n' "$(read_first_line "$SYSFS_ROOT/module/pcie_aspm/parameters/policy" 2>/dev/null || echo n/a)"
+  printf 'cpuidle_governor=%s\n' "$(read_first_line "$SYSFS_ROOT/devices/system/cpu/cpuidle/current_governor" 2>/dev/null || echo n/a)"
+  printf 'boost=%s\n' "$(read_first_line "$SYSFS_ROOT/devices/system/cpu/cpufreq/boost" 2>/dev/null || echo n/a)"
+  printf 'vm_dirty_writeback_cs=%s\n' "$(read_first_line "$PROC_SYS_ROOT/vm/dirty_writeback_centisecs" 2>/dev/null || echo n/a)"
+  printf 'vm_dirty_expire_cs=%s\n' "$(read_first_line "$PROC_SYS_ROOT/vm/dirty_expire_centisecs" 2>/dev/null || echo n/a)"
+  local p
+  for p in "$SYSFS_ROOT"/devices/system/cpu/cpufreq/policy*; do
+    [[ -d $p ]] || continue
+    printf '%s: gov=%s max=%s rate_limit_us=%s\n' \
+      "$(basename "$p")" \
+      "$(read_first_line "$p/scaling_governor" 2>/dev/null || echo n/a)" \
+      "$(read_first_line "$p/scaling_max_freq" 2>/dev/null || echo n/a)" \
+      "$(read_first_line "$p/schedutil/rate_limit_us" 2>/dev/null || echo n/a)"
+  done
+}
+
+case "${1:-apply}" in
+  apply) cmd_apply ;;
+  monitor) cmd_monitor ;;
+  status) cmd_status ;;
+  *)
+    echo "Usage: omarchy-apple-silicon-power [apply|monitor|status]" >&2
+    exit 2
+    ;;
+esac
