@@ -1,0 +1,13 @@
+[Unit]
+Description=Omarchy Apple Silicon 1-degree lid-angle suspend watcher
+After=systemd-logind.service
+ConditionPathExists=/sys/bus/iio/devices
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/omarchy-apple-silicon-lid-suspend
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

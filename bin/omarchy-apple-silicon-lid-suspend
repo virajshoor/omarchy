@@ -1,0 +1,448 @@
+#!/usr/bin/python3
+
+# omarchy:summary=Trigger suspend at 1 degree via Apple Silicon AOP lid-angle sensor
+# omarchy:args=[status]
+# omarchy:hidden=true
+# omarchy:requires-sudo=true
+
+"""Apple Silicon lid-angle suspend watcher.
+
+Dynamically discovers the Apple AOP Lid Angle Sensor (aop-sensors-las) under
+/sys/bus/iio/devices/ and triggers systemd-logind suspend when the lid closes
+to <= CLOSE_ANGLE_DEG (default: 1 degree), while respecting external monitors
+(clamshell mode), Omarchy's sleep-disabled toggle, logind sleep/lid inhibitors,
+and logind's HandleLidSwitchExternalPower policy when on AC power.
+
+Optional overrides: /etc/default/omarchy-apple-silicon-lid-suspend (KEY=VALUE)
+  CLOSE_ANGLE_DEG=1
+  OPEN_ANGLE_DEG=5
+  NEAR_ANGLE_DEG=20
+  CONFIRM_READS=2
+  WAKE_GRACE_SEC=3.0
+  POLL_FAR_SEC=0.5
+  POLL_NEAR_SEC=0.12
+"""
+
+from __future__ import annotations
+
+import glob
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+INTERNAL_DRM_RE = re.compile(r"-(eDP|LVDS|DSI)-[^/]+/status$")
+
+DEFAULT_CFG: dict[str, float | int] = {
+    "CLOSE_ANGLE_DEG": 1,
+    "OPEN_ANGLE_DEG": 5,
+    "NEAR_ANGLE_DEG": 20,
+    "CONFIRM_READS": 2,
+    "WAKE_GRACE_SEC": 3.0,
+    "POLL_FAR_SEC": 0.5,
+    "POLL_NEAR_SEC": 0.12,
+}
+
+
+def load_config(path: str) -> dict[str, float | int]:
+    cfg = dict(DEFAULT_CFG)
+    if not path or not os.path.isfile(path):
+        return cfg
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k not in cfg:
+                    continue
+                if isinstance(cfg[k], int):
+                    iv = int(v)
+                    if iv >= 0:
+                        cfg[k] = iv
+                else:
+                    fv = float(v)
+                    if fv > 0:
+                        cfg[k] = fv
+    except Exception as exc:
+        print(f"omarchy-apple-silicon-lid-suspend: warning reading {path}: {exc}", file=sys.stderr, flush=True)
+    if int(cfg["OPEN_ANGLE_DEG"]) <= int(cfg["CLOSE_ANGLE_DEG"]):
+        cfg["OPEN_ANGLE_DEG"] = int(cfg["CLOSE_ANGLE_DEG"]) + 3
+    if int(cfg["CONFIRM_READS"]) < 1:
+        cfg["CONFIRM_READS"] = 1
+    return cfg
+
+
+def discover_las_path(sysfs_root: str) -> str | None:
+    pattern = os.path.join(sysfs_root, "bus", "iio", "devices", "iio:device*")
+    for dev in sorted(glob.glob(pattern)):
+        name_file = os.path.join(dev, "name")
+        raw_file = os.path.join(dev, "in_angl_raw")
+        try:
+            if Path(name_file).read_text(encoding="utf-8").strip() == "aop-sensors-las":
+                if os.path.isfile(raw_file):
+                    return raw_file
+        except OSError:
+            continue
+    return None
+
+
+def read_angle(raw_path: str) -> int | None:
+    try:
+        with open(raw_path, "r", encoding="utf-8") as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def has_external_monitor(sysfs_root: str) -> bool:
+    pattern = os.path.join(sysfs_root, "class", "drm", "card*-*", "status")
+    for status_path in glob.glob(pattern):
+        if INTERNAL_DRM_RE.search(status_path):
+            continue
+        try:
+            if Path(status_path).read_text(encoding="utf-8").strip() == "connected":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def is_ac_online(sysfs_root: str) -> bool:
+    pattern = os.path.join(sysfs_root, "class", "power_supply", "*")
+    for supply in glob.glob(pattern):
+        try:
+            if Path(supply, "type").read_text(encoding="utf-8").strip() != "Mains":
+                continue
+            if Path(supply, "online").read_text(encoding="utf-8").strip() == "1":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def read_logind_lid_external_power(logind_conf_dir: str) -> str:
+    """Return effective HandleLidSwitchExternalPower from logind drop-ins (default: suspend)."""
+    action = "suspend"
+    base_conf = os.path.join(os.path.dirname(logind_conf_dir), "logind.conf")
+    files = []
+    if os.path.isfile(base_conf):
+        files.append(base_conf)
+    if os.path.isdir(logind_conf_dir):
+        files.extend(sorted(glob.glob(os.path.join(logind_conf_dir, "*.conf"))))
+    for path in files:
+        try:
+            for raw in Path(path).read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == "HandleLidSwitchExternalPower":
+                    action = v.strip().lower()
+        except OSError:
+            continue
+    return action
+
+
+def should_skip_for_ac_policy(sysfs_root: str, logind_conf_dir: str) -> bool:
+    if not is_ac_online(sysfs_root):
+        return False
+    return read_logind_lid_external_power(logind_conf_dir) == "ignore"
+
+
+def sleep_disabled_by_omarchy(sleep_conf_dir: str) -> bool:
+    return os.path.isfile(os.path.join(sleep_conf_dir, "omarchy-sleep-disabled.conf"))
+
+
+def logind_get_property(busctl_bin: str, prop: str) -> str | None:
+    try:
+        res = subprocess.run(
+            [
+                busctl_bin,
+                "--timeout=2",
+                "get-property",
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                prop,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        return res.stdout.strip()
+    except OSError:
+        return None
+
+
+def is_suspend_blocked(busctl_bin: str) -> bool:
+    prep = logind_get_property(busctl_bin, "PreparingForSleep")
+    if prep == "b true":
+        return True
+    blocked = logind_get_property(busctl_bin, "BlockInhibited")
+    if blocked:
+        m = re.search(r'"([^"]*)"', blocked)
+        if m:
+            tokens = {t for t in m.group(1).split(":") if t}
+            if "sleep" in tokens or "handle-lid-switch" in tokens:
+                return True
+    return False
+
+
+def trigger_suspend(busctl_bin: str) -> bool:
+    try:
+        res = subprocess.run(
+            [
+                busctl_bin,
+                "--timeout=5",
+                "call",
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "Suspend",
+                "b",
+                "false",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            print(
+                f"omarchy-apple-silicon-lid-suspend: Suspend call returned {res.returncode}: {res.stderr.strip()}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        return True
+    except OSError as exc:
+        print(f"omarchy-apple-silicon-lid-suspend: failed to call Suspend: {exc}", file=sys.stderr, flush=True)
+        return False
+
+
+def sleep_offset_sec() -> float:
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+
+
+class SleepStateTracker:
+    def __init__(self, dbus_monitor_bin: str) -> None:
+        self.dbus_monitor_bin = dbus_monitor_bin
+        self._lock = threading.Lock()
+        self._sleeping = False
+        self._last_wake = 0.0
+        self._wake_seq = 0
+        self._stop = threading.Event()
+        self._proc: subprocess.Popen[str] | None = None
+
+    def start(self) -> None:
+        t = threading.Thread(target=self._run, name="sleep-watcher", daemon=True)
+        t.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def snapshot(self) -> tuple[bool, float, int]:
+        with self._lock:
+            return self._sleeping, self._last_wake, self._wake_seq
+
+    def mark_woken(self) -> None:
+        with self._lock:
+            self._sleeping = False
+            self._last_wake = time.monotonic()
+            self._wake_seq += 1
+
+    def _run(self) -> None:
+        rule = (
+            "type='signal',sender='org.freedesktop.login1',"
+            "interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"
+        )
+        while not self._stop.is_set():
+            try:
+                self._proc = subprocess.Popen(
+                    [self.dbus_monitor_bin, "--system", rule],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                assert self._proc.stdout is not None
+                for line in self._proc.stdout:
+                    if self._stop.is_set():
+                        break
+                    if "boolean true" in line:
+                        with self._lock:
+                            self._sleeping = True
+                    elif "boolean false" in line:
+                        self.mark_woken()
+                self._proc.wait()
+            except OSError:
+                pass
+            if not self._stop.is_set():
+                self._stop.wait(2.0)
+
+
+def main() -> int:
+    test_mode = os.geteuid() != 0 and os.environ.get("OMARCHY_TEST_MODE") == "1"
+    sysfs_root = os.environ.get("OMARCHY_SYSFS_ROOT", "/sys") if test_mode else "/sys"
+    busctl_bin = os.environ.get("OMARCHY_BUSCTL_BIN", "/usr/bin/busctl") if test_mode else "/usr/bin/busctl"
+    dbus_monitor_bin = (
+        os.environ.get("OMARCHY_DBUS_MONITOR_BIN", "/usr/bin/dbus-monitor")
+        if test_mode
+        else "/usr/bin/dbus-monitor"
+    )
+    sleep_conf_dir = (
+        os.environ.get("OMARCHY_SLEEP_CONF_DIR", "/etc/systemd/sleep.conf.d")
+        if test_mode
+        else "/etc/systemd/sleep.conf.d"
+    )
+    logind_conf_dir = (
+        os.environ.get("OMARCHY_LOGIND_CONF_DIR", "/etc/systemd/logind.conf.d")
+        if test_mode
+        else "/etc/systemd/logind.conf.d"
+    )
+    defaults_file = (
+        os.environ.get("OMARCHY_DEFAULTS_FILE", "")
+        if test_mode
+        else "/etc/default/omarchy-apple-silicon-lid-suspend"
+    )
+
+    cfg = load_config(defaults_file)
+    close_deg = int(cfg["CLOSE_ANGLE_DEG"])
+    open_deg = int(cfg["OPEN_ANGLE_DEG"])
+    near_deg = int(cfg["NEAR_ANGLE_DEG"])
+    confirm_reads = int(cfg["CONFIRM_READS"])
+    wake_grace = float(cfg["WAKE_GRACE_SEC"])
+    poll_far = float(cfg["POLL_FAR_SEC"])
+    poll_near = float(cfg["POLL_NEAR_SEC"])
+
+    if len(sys.argv) > 1 and sys.argv[1] == "status":
+        las_path = discover_las_path(sysfs_root)
+        angle = read_angle(las_path) if las_path else None
+        ext = has_external_monitor(sysfs_root)
+        ac_skip = should_skip_for_ac_policy(sysfs_root, logind_conf_dir)
+        print(f"sensor={las_path or 'not-found'}")
+        print(f"angle_deg={angle if angle is not None else 'unknown'}")
+        print(f"close_threshold_deg={close_deg}")
+        print(f"open_rearm_deg={open_deg}")
+        print(f"external_monitor={'yes' if ext else 'no'}")
+        print(f"ac_policy_ignore={'yes' if ac_skip else 'no'}")
+        return 0
+
+    stop_event = threading.Event()
+
+    def handle_sig(_signum: int, _frame: object) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    tracker = SleepStateTracker(dbus_monitor_bin)
+    tracker.start()
+
+    las_path: str | None = None
+    armed = False
+    low_streak = 0
+    seen_wake_seq = 0
+    last_sleep_offset = sleep_offset_sec()
+    last_trigger_mono = 0.0
+
+    print(
+        f"omarchy-apple-silicon-lid-suspend: started (close<={close_deg}deg, rearm>={open_deg}deg, "
+        f"confirm={confirm_reads}, wake_grace={wake_grace}s)",
+        flush=True,
+    )
+
+    try:
+        while not stop_event.is_set():
+            if las_path is None or not os.path.isfile(las_path):
+                las_path = discover_las_path(sysfs_root)
+                if las_path is None:
+                    stop_event.wait(2.0)
+                    continue
+                print(f"omarchy-apple-silicon-lid-suspend: discovered sensor {las_path}", flush=True)
+
+            cur_offset = sleep_offset_sec()
+            if cur_offset - last_sleep_offset > 1.0:
+                tracker.mark_woken()
+                armed = False
+                low_streak = 0
+            last_sleep_offset = cur_offset
+
+            sleeping, last_wake, wake_seq = tracker.snapshot()
+            if wake_seq != seen_wake_seq:
+                seen_wake_seq = wake_seq
+                armed = False
+                low_streak = 0
+
+            if sleeping:
+                armed = False
+                low_streak = 0
+                stop_event.wait(poll_far)
+                continue
+
+            angle = read_angle(las_path)
+            if angle is None:
+                las_path = None
+                low_streak = 0
+                stop_event.wait(1.0)
+                continue
+
+            now = time.monotonic()
+
+            if not armed:
+                if angle >= open_deg and (last_wake == 0.0 or (now - last_wake) >= wake_grace):
+                    armed = True
+                    low_streak = 0
+                stop_event.wait(poll_far)
+                continue
+
+            if angle <= close_deg:
+                low_streak += 1
+                if low_streak >= confirm_reads and (now - last_trigger_mono) >= 5.0:
+                    if (
+                        has_external_monitor(sysfs_root)
+                        or should_skip_for_ac_policy(sysfs_root, logind_conf_dir)
+                        or sleep_disabled_by_omarchy(sleep_conf_dir)
+                        or is_suspend_blocked(busctl_bin)
+                    ):
+                        low_streak = 0
+                        stop_event.wait(poll_far)
+                        continue
+
+                    print(
+                        f"omarchy-apple-silicon-lid-suspend: lid at {angle}deg (<= {close_deg}deg); triggering suspend",
+                        flush=True,
+                    )
+                    last_trigger_mono = now
+                    armed = False
+                    low_streak = 0
+                    trigger_suspend(busctl_bin)
+                    stop_event.wait(1.0)
+                    continue
+                stop_event.wait(poll_near)
+            else:
+                low_streak = 0
+                stop_event.wait(poll_near if angle < near_deg else poll_far)
+    finally:
+        tracker.stop()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
