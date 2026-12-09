@@ -1,0 +1,57 @@
+#!/bin/bash
+
+# omarchy:summary=Build runtime avahi-daemon config with bounded mDNS cache
+# omarchy:args=[src] [dst]
+# omarchy:hidden=true
+# omarchy:requires-sudo=true
+
+# Builds a runtime avahi-daemon.conf from the untouched packaged
+# /etc/avahi/avahi-daemon.conf with a bounded cache-entries-max (default 256).
+# On large/noisy Wi-Fi LANs, Avahi's default 4096-entry cache turns every
+# incoming mDNS packet into expensive O(cache) work.
+
+set -euo pipefail
+
+src="${1:-/etc/avahi/avahi-daemon.conf}"
+dst="${2:-/run/omarchy-avahi/avahi-daemon.conf}"
+max="${CACHE_ENTRIES_MAX:-256}"
+
+if [[ -r /etc/default/omarchy-avahi && ${OMARCHY_TEST_MODE:-0} != "1" ]]; then
+  override=$(awk -F= '$1 == "CACHE_ENTRIES_MAX" && $2 ~ /^[0-9]+$/ { print $2 }' /etc/default/omarchy-avahi | tail -n1 || true)
+  if [[ -n $override ]]; then
+    max="$override"
+  fi
+fi
+
+if ! [[ $max =~ ^[0-9]+$ ]] || (( max < 32 )); then
+  max=256
+fi
+
+mkdir -p "$(dirname "$dst")"
+tmp="$dst.tmp.$$"
+
+if [[ -r $src ]]; then
+  awk -v max="$max" '
+    BEGIN { insec = 0; done = 0; seen = 0 }
+    /^[[:space:]]*\[/ {
+      if (insec && !done) { print "cache-entries-max=" max; done = 1 }
+      insec = ($0 ~ /^[[:space:]]*\[server\]/)
+      if (insec) seen = 1
+      print
+      next
+    }
+    insec && /^[[:space:]]*#?[[:space:]]*cache-entries-max[[:space:]]*=/ {
+      if (!done) { print "cache-entries-max=" max; done = 1 }
+      next
+    }
+    { print }
+    END {
+      if (insec && !done) { print "cache-entries-max=" max; done = 1 }
+      if (!seen) { print "[server]"; print "cache-entries-max=" max }
+    }' "$src" >"$tmp"
+else
+  printf '[server]\ncache-entries-max=%s\n' "$max" >"$tmp"
+fi
+
+chmod 0644 "$tmp"
+mv -f "$tmp" "$dst"

@@ -1,0 +1,15 @@
+#!/usr/sbin/nft -f
+# Rate-limit inbound mDNS (UDP 5353) floods in-kernel so busy campus/office
+# Wi-Fi networks cannot wake avahi-daemon, browsers, and Steam hundreds of
+# times per second. Normal home discovery (printers, AirPlay, Chromecast)
+# stays well under 10 pkt/s with a 50-packet burst.
+# Uses its own table so it coexists cleanly with ufw.
+table inet omarchy_mdns_guard
+delete table inet omarchy_mdns_guard
+table inet omarchy_mdns_guard {
+  chain input {
+    type filter hook input priority filter - 5; policy accept;
+    iifname "lo" accept
+    udp dport 5353 limit rate over 10/second burst 50 packets counter drop
+  }
+}

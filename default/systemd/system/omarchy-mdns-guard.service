@@ -1,0 +1,15 @@
+[Unit]
+Description=Omarchy mDNS flood guard (rate-limits inbound UDP 5353)
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target avahi-daemon.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nft -f /etc/nftables.d/omarchy-mdns-guard.nft
+ExecStop=-/usr/bin/nft delete table inet omarchy_mdns_guard
+
+[Install]
+WantedBy=multi-user.target
