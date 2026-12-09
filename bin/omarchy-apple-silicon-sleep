@@ -1,0 +1,640 @@
+#!/bin/bash
+
+# omarchy:summary=Quiesce PCIe, audio, and empty USB-C wakeup during s2idle on Apple Silicon
+# omarchy:args=<pre|post> [suspend|hibernate|hybrid-sleep]
+# omarchy:hidden=true
+# omarchy:requires-sudo=true
+
+# On Apple Silicon Macs, s2idle leaves several subsystems powered:
+# - Broadcom Wi-Fi (brcmfmac) and Bluetooth (hci_bcm4377) keep PCIe root ports
+#   in D0 at 5.0 GT/s across sleep.
+# - speakersafetyd keeps the TAS2764 speaker amplifiers and MCA audio DMA
+#   running across sleep.
+# - An empty sdhci-pci SD card reader stays in D0, and unoccupied dwc3-apple
+#   USB-C ports keep power/wakeup enabled.
+#
+# Invoked via systemd drop-ins on systemd-suspend.service and
+# systemd-suspend-then-hibernate.service (ExecStartPre / ExecStopPost) so post
+# restoration runs even if suspend aborts mid-way.
+
+set -u
+
+action="${1:-}"
+sleep_type="${2:-suspend}"
+
+if (( ${EUID:-$(id -u)} != 0 )) && [[ ${OMARCHY_TEST_MODE:-0} == "1" ]]; then
+  SYSFS_ROOT="${OMARCHY_SYSFS_ROOT:-/sys}"
+  if [[ -z ${OMARCHY_RUN_DIR:-} ]]; then
+    echo "OMARCHY_RUN_DIR must be set in OMARCHY_TEST_MODE=1" >&2
+    exit 2
+  fi
+  RUN_DIR="$OMARCHY_RUN_DIR"
+  IW_BIN="${OMARCHY_IW_BIN:-$(command -v iw || echo /usr/bin/iw)}"
+  IP_BIN="${OMARCHY_IP_BIN:-$(command -v ip || echo /usr/bin/ip)}"
+  RFKILL_BIN="${OMARCHY_RFKILL_BIN:-$(command -v rfkill || echo /usr/bin/rfkill)}"
+  MODPROBE_BIN="${OMARCHY_MODPROBE_BIN:-$(command -v modprobe || echo /usr/bin/modprobe)}"
+  SYSTEMCTL_BIN="${OMARCHY_SYSTEMCTL_BIN:-$(command -v systemctl || echo /usr/bin/systemctl)}"
+  POWER_TUNE_BIN="${OMARCHY_POWER_TUNE_BIN:-/usr/bin/omarchy-apple-silicon-power}"
+  DEFAULTS_FILE="${OMARCHY_DEFAULTS_FILE:-}"
+else
+  SYSFS_ROOT="/sys"
+  RUN_DIR="/run/omarchy-apple-silicon-sleep"
+  IW_BIN="/usr/bin/iw"
+  IP_BIN="/usr/bin/ip"
+  RFKILL_BIN="/usr/bin/rfkill"
+  MODPROBE_BIN="/usr/bin/modprobe"
+  SYSTEMCTL_BIN="/usr/bin/systemctl"
+  POWER_TUNE_BIN="/usr/bin/omarchy-apple-silicon-power"
+  DEFAULTS_FILE="/etc/default/omarchy-apple-silicon-sleep"
+fi
+
+STATE_FILE="$RUN_DIR/state"
+
+# Feature toggles (overridable via /etc/default/omarchy-apple-silicon-sleep)
+SLEEP_UNLOAD_WIFI="1"
+SLEEP_UNBIND_BT="1"
+SLEEP_UNBIND_SDHCI="1"
+SLEEP_QUIESCE_AUDIO="1"
+SLEEP_QUIESCE_EMPTY_USB="1"
+SLEEP_BLOCK_BT="0"
+
+if [[ -n $DEFAULTS_FILE && -r $DEFAULTS_FILE ]]; then
+  while IFS='=' read -r k v; do
+    [[ $v == "0" || $v == "1" ]] || continue
+    case "$k" in
+      SLEEP_UNLOAD_WIFI) SLEEP_UNLOAD_WIFI="$v" ;;
+      SLEEP_UNBIND_BT) SLEEP_UNBIND_BT="$v" ;;
+      SLEEP_UNBIND_SDHCI) SLEEP_UNBIND_SDHCI="$v" ;;
+      SLEEP_QUIESCE_AUDIO) SLEEP_QUIESCE_AUDIO="$v" ;;
+      SLEEP_QUIESCE_EMPTY_USB) SLEEP_QUIESCE_EMPTY_USB="$v" ;;
+      SLEEP_BLOCK_BT) SLEEP_BLOCK_BT="$v" ;;
+    esac
+  done <"$DEFAULTS_FILE"
+fi
+
+read_first_line() {
+  local path="$1"
+  local line=""
+  [[ -r $path ]] || return 1
+  IFS= read -r line <"$path" 2>/dev/null || true
+  printf '%s\n' "$line"
+}
+
+write_sysfs() {
+  local path="$1"
+  local value="$2"
+  [[ -e $path && -w $path ]] || return 0
+  printf '%s' "$value" >"$path" 2>/dev/null || true
+}
+
+read_active_aspm() {
+  local policy_file="$SYSFS_ROOT/module/pcie_aspm/parameters/policy"
+  [[ -r $policy_file ]] || return 1
+  sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$policy_file" 2>/dev/null
+}
+
+atomic_write_file() {
+  local target="$1"
+  local dir tmp
+  dir=$(dirname "$target")
+  mkdir -p "$dir" || return 1
+  tmp=$(mktemp "$dir/.tmp.XXXXXX") || return 1
+  cat >"$tmp"
+  chmod 0600 "$tmp" 2>/dev/null || true
+  mv -fT "$tmp" "$target"
+}
+
+is_safe_bdf() {
+  [[ $1 =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$ ]]
+}
+
+is_safe_led_name() {
+  [[ $1 =~ ^[a-zA-Z0-9:._-]+$ && $1 != *..* ]]
+}
+
+is_safe_soc_dev_name() {
+  [[ $1 =~ ^[a-zA-Z0-9._-]+$ && $1 != *..* ]]
+}
+
+bt_is_unblocked() {
+  [[ -x $RFKILL_BIN ]] || return 1
+  local soft
+  soft=$("$RFKILL_BIN" -rn -o TYPE,SOFT 2>/dev/null | awk '$1 == "bluetooth" { print $2; exit }')
+  [[ $soft == "unblocked" ]]
+}
+
+bt_has_connected_device() {
+  local link
+  for link in "$SYSFS_ROOT"/class/bluetooth/hci*/hci*:*; do
+    [[ -e $link ]] && return 0
+  done
+  return 1
+}
+
+sd_card_present() {
+  local mmc
+  for mmc in "$SYSFS_ROOT"/bus/mmc/devices/*; do
+    [[ -e $mmc ]] && return 0
+  done
+  return 1
+}
+
+usb_controller_is_empty() {
+  local usb_dir="$1"
+  local child
+  for child in "$usb_dir"/xhci-hcd* "$usb_dir"/usb*; do
+    [[ -e $child ]] && return 1
+  done
+  local link port_name
+  for link in "$usb_dir"/consumer:typec:port*; do
+    [[ -e $link || -L $link ]] || continue
+    port_name="${link##*:}"
+    if [[ $port_name =~ ^port[0-9]+$ && -e "$SYSFS_ROOT/class/typec/${port_name}-partner" ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+read_max_nonboost_freq() {
+  local policy_dir="$1"
+  local avail best=0 f
+  avail=$(read_first_line "$policy_dir/scaling_available_frequencies" 2>/dev/null || true)
+  for f in $avail; do
+    [[ $f =~ ^[0-9]+$ ]] || continue
+    if (( f > best )); then
+      best=$f
+    fi
+  done
+  (( best > 0 )) && printf '%s\n' "$best"
+}
+
+do_pre() {
+  local have_existing_state=0
+  [[ -s $STATE_FILE ]] && have_existing_state=1
+
+  local bt_was_unblocked=0
+  local speakersafetyd_was_active=0
+  local wifi_unloaded=0
+  local wifi_unbound_bdfs=()
+  local bt_unbound_bdfs=()
+  local sdhci_unbound_bdfs=()
+  local usb_quiesced_devs=()
+
+  if [[ $SLEEP_QUIESCE_AUDIO == "1" && -x $SYSTEMCTL_BIN ]]; then
+    if "$SYSTEMCTL_BIN" is-active --quiet speakersafetyd.service 2>/dev/null; then
+      speakersafetyd_was_active=1
+    fi
+  fi
+
+  if [[ $SLEEP_BLOCK_BT == "1" ]] && bt_is_unblocked && ! bt_has_connected_device; then
+    bt_was_unblocked=1
+  fi
+
+  # Snapshot keyboard backlight before blanking
+  local kbd_lines=()
+  local led led_name cur_bright
+  for led in "$SYSFS_ROOT"/class/leds/*kbd_backlight*; do
+    [[ -r $led/brightness ]] || continue
+    led_name=$(basename "$led")
+    cur_bright=$(read_first_line "$led/brightness" || true)
+    [[ $cur_bright =~ ^[0-9]+$ ]] && kbd_lines+=("kbd:${led_name}=${cur_bright}")
+  done
+
+  local aspm_cur=""
+  aspm_cur=$(read_active_aspm || true)
+
+  local pci_lines=()
+  local drv dev bdf ctl wk
+  for drv in brcmfmac hci_bcm4377 sdhci-pci; do
+    for dev in "$SYSFS_ROOT/bus/pci/drivers/$drv"/*; do
+      [[ -d $dev ]] || continue
+      bdf=$(basename "$dev")
+      is_safe_bdf "$bdf" || continue
+      if [[ -r $dev/power/control ]]; then
+        ctl=$(read_first_line "$dev/power/control" || true)
+        [[ -n $ctl ]] && pci_lines+=("pci_ctl:${drv}:${bdf}=${ctl}")
+      fi
+      if [[ $drv == "brcmfmac" && -r $dev/power/wakeup ]]; then
+        wk=$(read_first_line "$dev/power/wakeup" || true)
+        [[ -n $wk ]] && pci_lines+=("pci_wk:${drv}:${bdf}=${wk}")
+      fi
+    done
+  done
+
+  local wifi_ps_lines=()
+  if [[ -x $IW_BIN ]]; then
+    local net iface ps_state
+    for net in "$SYSFS_ROOT"/class/net/*; do
+      [[ -d $net/wireless ]] || continue
+      iface=$(basename "$net")
+      [[ $iface =~ ^[a-zA-Z0-9._-]+$ ]] || continue
+      ps_state=$("$IW_BIN" dev "$iface" get power_save 2>/dev/null | awk '{print $NF}')
+      if [[ $ps_state == "on" || $ps_state == "off" ]]; then
+        wifi_ps_lines+=("wifi_ps:${iface}=${ps_state}")
+      fi
+    done
+  fi
+
+  local cpu_lines=()
+  local boost_file="$SYSFS_ROOT/devices/system/cpu/cpufreq/boost"
+  local boost_cur=""
+  if [[ -r $boost_file ]]; then
+    boost_cur=$(read_first_line "$boost_file" || true)
+    [[ $boost_cur =~ ^[01]$ ]] && cpu_lines+=("cpu_boost=${boost_cur}")
+  fi
+
+  local p pn gov maxf hw_max nonboost_max rlim
+  for p in "$SYSFS_ROOT"/devices/system/cpu/cpufreq/policy*; do
+    [[ -d $p ]] || continue
+    pn=$(basename "$p")
+    gov=$(read_first_line "$p/scaling_governor" || true)
+    maxf=$(read_first_line "$p/scaling_max_freq" || true)
+    hw_max=$(read_first_line "$p/cpuinfo_max_freq" || true)
+    nonboost_max=$(read_max_nonboost_freq "$p" || true)
+    rlim=$(read_first_line "$p/schedutil/rate_limit_us" 2>/dev/null || true)
+    [[ -n $gov ]] && cpu_lines+=("cpu_gov:${pn}=${gov}")
+    if [[ $maxf =~ ^[0-9]+$ ]]; then
+      if [[ -n $hw_max && $maxf == "$hw_max" ]] ||
+        [[ $boost_cur == "0" && -n $nonboost_max && $maxf == "$nonboost_max" ]]; then
+        cpu_lines+=("cpu_max:${pn}=max")
+      else
+        cpu_lines+=("cpu_max:${pn}=${maxf}")
+      fi
+    fi
+    [[ $rlim =~ ^[0-9]+$ ]] && cpu_lines+=("cpu_rlim:${pn}=${rlim}")
+  done
+
+  # 1. Blank keyboard backlight
+  for led in "$SYSFS_ROOT"/class/leds/*kbd_backlight*; do
+    [[ -w $led/brightness ]] || continue
+    write_sysfs "$led/brightness" "0"
+  done
+
+  # 2. Disable spurious Wi-Fi PCIe wakeup (leave lid, SMC, keyboard/trackpad, RTC enabled)
+  for dev in "$SYSFS_ROOT/bus/pci/drivers/brcmfmac"/*; do
+    [[ -e $dev/power/wakeup ]] || continue
+    write_sysfs "$dev/power/wakeup" "disabled"
+  done
+
+  # 3. Quiesce unoccupied dwc3-apple USB-C wakeup sources during sleep
+  if [[ $SLEEP_QUIESCE_EMPTY_USB == "1" ]]; then
+    local udev ubase uwk
+    for udev in "$SYSFS_ROOT"/devices/platform/soc/*.usb; do
+      [[ -d $udev && -w $udev/power/wakeup ]] || continue
+      ubase=$(basename "$udev")
+      is_safe_soc_dev_name "$ubase" || continue
+      uwk=$(read_first_line "$udev/power/wakeup" || true)
+      if [[ $uwk == "enabled" ]] && usb_controller_is_empty "$udev"; then
+        write_sysfs "$udev/power/wakeup" "disabled"
+        usb_quiesced_devs+=("$ubase")
+      fi
+    done
+  fi
+
+  # 4. Pause speakersafetyd during sleep so TAS2764 amps and MCA DMA power off
+  if (( speakersafetyd_was_active == 1 )); then
+    "$SYSTEMCTL_BIN" stop speakersafetyd.service >/dev/null 2>&1 || true
+  fi
+
+  # 5. Power down Broadcom Wi-Fi during s2idle without touching rfkill
+  if [[ $SLEEP_UNLOAD_WIFI == "1" ]]; then
+    local had_brcmfmac=0
+    local brcm_bdfs=()
+    for dev in "$SYSFS_ROOT/bus/pci/drivers/brcmfmac"/*; do
+      [[ -d $dev ]] || continue
+      bdf=$(basename "$dev")
+      is_safe_bdf "$bdf" || continue
+      had_brcmfmac=1
+      brcm_bdfs+=("$bdf")
+    done
+
+    if (( had_brcmfmac == 1 )); then
+      if [[ -x $IP_BIN ]]; then
+        local net
+        for net in "$SYSFS_ROOT"/class/net/*; do
+          [[ -d $net/wireless ]] || continue
+          "$IP_BIN" link set dev "$(basename "$net")" down >/dev/null 2>&1 || true
+        done
+      fi
+      if [[ -x $MODPROBE_BIN ]] && "$MODPROBE_BIN" -r brcmfmac_wcc brcmfmac >/dev/null 2>&1; then
+        wifi_unloaded=1
+      elif [[ -w "$SYSFS_ROOT/bus/pci/drivers/brcmfmac/unbind" ]]; then
+        for bdf in "${brcm_bdfs[@]}"; do
+          if printf '%s' "$bdf" >"$SYSFS_ROOT/bus/pci/drivers/brcmfmac/unbind" 2>/dev/null; then
+            wifi_unbound_bdfs+=("$bdf")
+          fi
+        done
+      fi
+    fi
+  fi
+
+  if (( wifi_unloaded == 0 && ${#wifi_unbound_bdfs[@]} == 0 )) && [[ -x $IW_BIN ]]; then
+    local net iface
+    for net in "$SYSFS_ROOT"/class/net/*; do
+      [[ -d $net/wireless ]] || continue
+      iface=$(basename "$net")
+      "$IW_BIN" dev "$iface" set power_save on >/dev/null 2>&1 || true
+    done
+  fi
+
+  # 6. Unbind Broadcom Bluetooth PCI function when idle
+  if [[ $SLEEP_UNBIND_BT == "1" ]] && ! bt_has_connected_device; then
+    if [[ -w "$SYSFS_ROOT/bus/pci/drivers/hci_bcm4377/unbind" ]]; then
+      for dev in "$SYSFS_ROOT/bus/pci/drivers/hci_bcm4377"/*; do
+        [[ -d $dev ]] || continue
+        bdf=$(basename "$dev")
+        is_safe_bdf "$bdf" || continue
+        if printf '%s' "$bdf" >"$SYSFS_ROOT/bus/pci/drivers/hci_bcm4377/unbind" 2>/dev/null; then
+          bt_unbound_bdfs+=("$bdf")
+        fi
+      done
+    fi
+  elif (( bt_was_unblocked == 1 )) && [[ -x $RFKILL_BIN ]]; then
+    "$RFKILL_BIN" block bluetooth >/dev/null 2>&1 || true
+  fi
+
+  # 7. Unbind empty SD card reader PCI function during s2idle
+  if [[ $SLEEP_UNBIND_SDHCI == "1" ]] && ! sd_card_present; then
+    if [[ -w "$SYSFS_ROOT/bus/pci/drivers/sdhci-pci/unbind" ]]; then
+      for dev in "$SYSFS_ROOT/bus/pci/drivers/sdhci-pci"/*; do
+        [[ -d $dev ]] || continue
+        bdf=$(basename "$dev")
+        is_safe_bdf "$bdf" || continue
+        if printf '%s' "$bdf" >"$SYSFS_ROOT/bus/pci/drivers/sdhci-pci/unbind" 2>/dev/null; then
+          sdhci_unbound_bdfs+=("$bdf")
+        fi
+      done
+    fi
+  fi
+
+  # 8. Deepest PCIe ASPM and runtime PM on remaining PCI functions / root ports
+  local policy_file="$SYSFS_ROOT/module/pcie_aspm/parameters/policy"
+  if [[ -r $policy_file && -w $policy_file ]]; then
+    local avail
+    avail=$(read_first_line "$policy_file" || true)
+    if [[ " $avail " == *" powersupersave "* || " $avail " == *" [powersupersave] "* ]]; then
+      write_sysfs "$policy_file" "powersupersave"
+    elif [[ " $avail " == *" powersave "* || " $avail " == *" [powersave] "* ]]; then
+      write_sysfs "$policy_file" "powersave"
+    fi
+  fi
+  for drv in sdhci-pci hci_bcm4377 pcieport; do
+    for dev in "$SYSFS_ROOT/bus/pci/drivers/$drv"/*; do
+      [[ -e $dev/power/control ]] || continue
+      write_sysfs "$dev/power/control" "auto"
+    done
+  done
+
+  # Guard against double-pre overwriting an unparked snapshot
+  if (( have_existing_state == 0 )); then
+    local lines=()
+    lines+=("${kbd_lines[@]}")
+    [[ -n $aspm_cur ]] && lines+=("aspm=${aspm_cur}")
+    lines+=("${pci_lines[@]}")
+    lines+=("${wifi_ps_lines[@]}")
+    lines+=("bt_blocked_by_hook=${bt_was_unblocked}")
+    lines+=("speakersafetyd_stopped=${speakersafetyd_was_active}")
+    lines+=("wifi_unloaded_by_hook=${wifi_unloaded}")
+    for bdf in "${wifi_unbound_bdfs[@]}"; do
+      lines+=("wifi_unbound:${bdf}=1")
+    done
+    for bdf in "${bt_unbound_bdfs[@]}"; do
+      lines+=("bt_unbound:${bdf}=1")
+    done
+    for bdf in "${sdhci_unbound_bdfs[@]}"; do
+      lines+=("sdhci_unbound:${bdf}=1")
+    done
+    for ubase in "${usb_quiesced_devs[@]}"; do
+      lines+=("usb_wk:${ubase}=enabled")
+    done
+    lines+=("${cpu_lines[@]}")
+    printf '%s\n' "${lines[@]}" | atomic_write_file "$STATE_FILE" || true
+  fi
+
+  # 9. Park CPU clusters at minimum frequency / powersave during s2idle
+  write_sysfs "$boost_file" "0"
+  local minf avail_govs
+  for p in "$SYSFS_ROOT"/devices/system/cpu/cpufreq/policy*; do
+    [[ -d $p ]] || continue
+    avail_govs=$(read_first_line "$p/scaling_available_governors" 2>/dev/null || true)
+    if [[ " $avail_govs " == *" powersave "* ]]; then
+      write_sysfs "$p/scaling_governor" "powersave"
+    fi
+    minf=$(read_first_line "$p/cpuinfo_min_freq" 2>/dev/null || true)
+    if [[ $minf =~ ^[0-9]+$ ]]; then
+      write_sysfs "$p/scaling_max_freq" "$minf"
+    fi
+  done
+}
+
+failsafe_unpark_cpus() {
+  write_sysfs "$SYSFS_ROOT/devices/system/cpu/cpufreq/boost" "1"
+  local p maxf avail_govs
+  for p in "$SYSFS_ROOT"/devices/system/cpu/cpufreq/policy*; do
+    [[ -d $p ]] || continue
+    maxf=$(read_first_line "$p/cpuinfo_max_freq" 2>/dev/null || true)
+    if [[ $maxf =~ ^[0-9]+$ ]]; then
+      write_sysfs "$p/scaling_max_freq" "$maxf"
+    fi
+    avail_govs=$(read_first_line "$p/scaling_available_governors" 2>/dev/null || true)
+    if [[ " $avail_govs " == *" schedutil "* ]]; then
+      write_sysfs "$p/scaling_governor" "schedutil"
+    fi
+  done
+}
+
+any_cpu_parked() {
+  local p cur_gov cur_max min_freq
+  for p in "$SYSFS_ROOT"/devices/system/cpu/cpufreq/policy*; do
+    [[ -d $p ]] || continue
+    cur_gov=$(read_first_line "$p/scaling_governor" 2>/dev/null || true)
+    cur_max=$(read_first_line "$p/scaling_max_freq" 2>/dev/null || true)
+    min_freq=$(read_first_line "$p/cpuinfo_min_freq" 2>/dev/null || true)
+    if [[ $cur_gov == "powersave" && -n $min_freq && $cur_max == "$min_freq" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+do_post() {
+  local had_state=0
+  local did_failsafe=0
+
+  if [[ -r $STATE_FILE ]]; then
+    had_state=1
+    local key val
+
+    # Pass 1: restore CPU boost first so scaling_max_freq uncapping succeeds
+    while IFS='=' read -r key val; do
+      if [[ $key == "cpu_boost" && $val =~ ^[01]$ ]]; then
+        write_sysfs "$SYSFS_ROOT/devices/system/cpu/cpufreq/boost" "$val"
+      fi
+    done <"$STATE_FILE"
+
+    # Pass 2: restore CPU scaling_max_freq and governor
+    while IFS='=' read -r key val; do
+      [[ -n $key ]] || continue
+      case "$key" in
+        cpu_max:*)
+          local pn="${key#cpu_max:}"
+          if [[ $pn =~ ^policy[0-9]+$ ]]; then
+            local target_max=""
+            if [[ $val == "max" ]]; then
+              target_max=$(read_first_line "$SYSFS_ROOT/devices/system/cpu/cpufreq/$pn/cpuinfo_max_freq" 2>/dev/null || true)
+            elif [[ $val =~ ^[0-9]+$ ]]; then
+              target_max="$val"
+            fi
+            [[ $target_max =~ ^[0-9]+$ ]] && write_sysfs "$SYSFS_ROOT/devices/system/cpu/cpufreq/$pn/scaling_max_freq" "$target_max"
+          fi
+          ;;
+        cpu_gov:*)
+          local pn="${key#cpu_gov:}"
+          if [[ $pn =~ ^policy[0-9]+$ && $val =~ ^[a-z_]+$ ]]; then
+            write_sysfs "$SYSFS_ROOT/devices/system/cpu/cpufreq/$pn/scaling_governor" "$val"
+          fi
+          ;;
+      esac
+    done <"$STATE_FILE"
+
+    # Pass 3: reload/rebind PCIe devices, speakersafetyd, and USB wakeups
+    while IFS='=' read -r key val; do
+      [[ -n $key ]] || continue
+      case "$key" in
+        wifi_unloaded_by_hook)
+          if [[ $val == "1" && -x $MODPROBE_BIN ]]; then
+            "$MODPROBE_BIN" brcmfmac >/dev/null 2>&1 || true
+            local _w
+            for _w in {1..15}; do
+              local _has_wl=0 _net
+              for _net in "$SYSFS_ROOT"/class/net/*; do
+                [[ -d $_net/wireless ]] && _has_wl=1 && break
+              done
+              (( _has_wl == 1 )) && break
+              sleep 0.1
+            done
+          fi
+          ;;
+        wifi_unbound:*)
+          local bdf="${key#wifi_unbound:}"
+          if [[ $val == "1" ]] && is_safe_bdf "$bdf" && [[ ! -e "$SYSFS_ROOT/bus/pci/drivers/brcmfmac/$bdf" ]]; then
+            write_sysfs "$SYSFS_ROOT/bus/pci/drivers/brcmfmac/bind" "$bdf"
+          fi
+          ;;
+        bt_unbound:*)
+          local bdf="${key#bt_unbound:}"
+          if [[ $val == "1" ]] && is_safe_bdf "$bdf" && [[ ! -e "$SYSFS_ROOT/bus/pci/drivers/hci_bcm4377/$bdf" ]]; then
+            write_sysfs "$SYSFS_ROOT/bus/pci/drivers/hci_bcm4377/bind" "$bdf"
+          fi
+          ;;
+        sdhci_unbound:*)
+          local bdf="${key#sdhci_unbound:}"
+          if [[ $val == "1" ]] && is_safe_bdf "$bdf" && [[ ! -e "$SYSFS_ROOT/bus/pci/drivers/sdhci-pci/$bdf" ]]; then
+            write_sysfs "$SYSFS_ROOT/bus/pci/drivers/sdhci-pci/bind" "$bdf"
+          fi
+          ;;
+        speakersafetyd_stopped)
+          if [[ $val == "1" && -x $SYSTEMCTL_BIN ]]; then
+            "$SYSTEMCTL_BIN" start speakersafetyd.service >/dev/null 2>&1 || true
+            local _s
+            for _s in {1..10}; do
+              "$SYSTEMCTL_BIN" is-active --quiet speakersafetyd.service 2>/dev/null && break
+              sleep 0.05
+            done
+          fi
+          ;;
+        usb_wk:*)
+          local ubase="${key#usb_wk:}"
+          if is_safe_soc_dev_name "$ubase" && [[ $val == "enabled" || $val == "disabled" ]]; then
+            write_sysfs "$SYSFS_ROOT/devices/platform/soc/$ubase/power/wakeup" "$val"
+          fi
+          ;;
+      esac
+    done <"$STATE_FILE"
+
+    # Pass 4: restore schedutil rate_limit_us, PCI power controls, Wi-Fi power_save, kbd backlight
+    while IFS='=' read -r key val; do
+      [[ -n $key ]] || continue
+      case "$key" in
+        cpu_rlim:*)
+          local pn="${key#cpu_rlim:}"
+          if [[ $pn =~ ^policy[0-9]+$ && $val =~ ^[0-9]+$ ]]; then
+            write_sysfs "$SYSFS_ROOT/devices/system/cpu/cpufreq/$pn/schedutil/rate_limit_us" "$val"
+          fi
+          ;;
+        aspm)
+          if [[ $val =~ ^[a-z]+$ ]]; then
+            write_sysfs "$SYSFS_ROOT/module/pcie_aspm/parameters/policy" "$val"
+          fi
+          ;;
+        pci_ctl:*)
+          local rest="${key#pci_ctl:}"
+          local drv="${rest%%:*}"
+          local bdf="${rest#*:}"
+          if [[ $drv =~ ^[a-zA-Z0-9_-]+$ ]] && is_safe_bdf "$bdf" && [[ $val == "auto" || $val == "on" ]]; then
+            write_sysfs "$SYSFS_ROOT/bus/pci/drivers/$drv/$bdf/power/control" "$val"
+          fi
+          ;;
+        pci_wk:*)
+          local rest="${key#pci_wk:}"
+          local drv="${rest%%:*}"
+          local bdf="${rest#*:}"
+          if [[ $drv =~ ^[a-zA-Z0-9_-]+$ ]] && is_safe_bdf "$bdf" && [[ $val == "enabled" || $val == "disabled" ]]; then
+            write_sysfs "$SYSFS_ROOT/bus/pci/drivers/$drv/$bdf/power/wakeup" "$val"
+          fi
+          ;;
+        wifi_ps:*)
+          local iface="${key#wifi_ps:}"
+          if [[ $iface =~ ^[a-zA-Z0-9._-]+$ && ($val == "on" || $val == "off") && -x $IW_BIN ]]; then
+            if [[ -d "$SYSFS_ROOT/class/net/$iface/wireless" ]]; then
+              "$IW_BIN" dev "$iface" set power_save "$val" >/dev/null 2>&1 || true
+            else
+              local net
+              for net in "$SYSFS_ROOT"/class/net/*; do
+                [[ -d $net/wireless ]] || continue
+                "$IW_BIN" dev "$(basename "$net")" set power_save "$val" >/dev/null 2>&1 || true
+              done
+            fi
+          fi
+          ;;
+        bt_blocked_by_hook)
+          if [[ $val == "1" && -x $RFKILL_BIN ]]; then
+            "$RFKILL_BIN" unblock bluetooth >/dev/null 2>&1 || true
+          fi
+          ;;
+        kbd:*)
+          local led_name="${key#kbd:}"
+          if is_safe_led_name "$led_name" && [[ $val =~ ^[0-9]+$ ]]; then
+            write_sysfs "$SYSFS_ROOT/class/leds/$led_name/brightness" "$val"
+          fi
+          ;;
+      esac
+    done <"$STATE_FILE"
+
+    rm -f "$STATE_FILE" 2>/dev/null || true
+  fi
+
+  # Failsafe: never leave CPUs parked or speakersafetyd stopped if enabled
+  if any_cpu_parked; then
+    failsafe_unpark_cpus
+    did_failsafe=1
+  fi
+  if [[ -x $SYSTEMCTL_BIN ]] && "$SYSTEMCTL_BIN" is-enabled --quiet speakersafetyd.service 2>/dev/null; then
+    if ! "$SYSTEMCTL_BIN" is-active --quiet speakersafetyd.service 2>/dev/null; then
+      "$SYSTEMCTL_BIN" start speakersafetyd.service >/dev/null 2>&1 || true
+    fi
+  fi
+
+  if (( had_state == 1 || did_failsafe == 1 )) && [[ -x $POWER_TUNE_BIN ]]; then
+    "$POWER_TUNE_BIN" apply >/dev/null 2>&1 || true
+  fi
+}
+
+case "$action" in
+  pre) do_pre ;;
+  post) do_post ;;
+  *) exit 0 ;;
+esac
+
+exit 0
